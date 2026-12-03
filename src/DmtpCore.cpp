@@ -243,7 +243,7 @@ int32_t DmtpCore::disConnect(int32_t clientId) {
             }
         }
 
-        if (mChannelClientId == clientId) {
+        if (clientId > 0 && mChannelClientId == clientId) {
             mChannelClientId = -1;
             mChannelClient.reset();
             mChannelEnabled = false;
@@ -272,13 +272,31 @@ int32_t DmtpCore::disConnect(int32_t clientId) {
 }
 
 int32_t DmtpCore::registerAsChannel(int32_t clientId) {
-    std::lock_guard<std::mutex> lock(mMutex);
-    auto it = mClients.find(clientId);
-    if (it == mClients.end()) {
-        return kErrServiceUnavailable;
+    bool notifyChannelOff = false;
+    std::vector<std::shared_ptr<ClientEndpoint>> targets;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        auto it = mClients.find(clientId);
+        if (it == mClients.end()) {
+            return kErrServiceUnavailable;
+        }
+        const bool wasAvailable = (mChannelClient != nullptr && mChannelEnabled);
+        const bool ownerChanged = (mChannelClientId != clientId);
+        mChannelClientId = clientId;
+        mChannelClient = it->second.endpoint;
+        if (ownerChanged) {
+            mChannelEnabled = false;
+            if (wasAvailable) {
+                notifyChannelOff = true;
+                targets = snapshotClientsLocked();
+            }
+        }
     }
-    mChannelClientId = clientId;
-    mChannelClient = it->second.endpoint;
+    if (notifyChannelOff) {
+        for (const auto& ep : targets) {
+            ep->onChannelAvailableChanged(false);
+        }
+    }
     return kErrNoErr;
 }
 
@@ -286,7 +304,7 @@ int32_t DmtpCore::unRegitsterChannel(int32_t clientId) {
     std::vector<std::shared_ptr<ClientEndpoint>> targets;
     {
         std::lock_guard<std::mutex> lock(mMutex);
-        if (mChannelClientId != clientId) {
+        if (clientId <= 0 || mChannelClientId != clientId || !mChannelClient) {
             return kErrNoErr;
         }
         mChannelClientId = -1;
@@ -547,7 +565,12 @@ int32_t DmtpCore::sendMessage(int32_t sessionId, const CoreDmtpMessage& msg, int
         }
 
         const SessionRecord& sess = sit->second;
-        const size_t payloadLen = std::min(msg.data.size(), kDmtpMaxPayloadSize);
+        // Only V1 12-byte wire frames are bounded by uint16_t dataSize; local
+        // DmtpMessage and V2 DmtpFrameWrapper (int32_t mDataSize) preserve full payload.
+        const bool isV1Remote = (!isLocal && mDeviceVersion == 1);
+        const size_t payloadLen = isV1Remote
+                                      ? std::min(msg.data.size(), kDmtpMaxPayloadSize)
+                                      : msg.data.size();
 
         frame.magic = (!isLocal && mDeviceVersion >= 2) ? kDmtpMagicV2 : kDmtpMagicV1;
         frame.topicId = sess.topicId;
@@ -558,7 +581,7 @@ int32_t DmtpCore::sendMessage(int32_t sessionId, const CoreDmtpMessage& msg, int
         frame.msgId = static_cast<uint16_t>(msg.msgId & 0xFFFF);
         frame.serialNumb = nextSerialLocked();
         frame.data.assign(msg.data.begin(), msg.data.begin() + payloadLen);
-        frame.dataSize = static_cast<uint16_t>(payloadLen);
+        frame.dataSize = static_cast<uint16_t>(std::min(payloadLen, kDmtpMaxPayloadSize));
 
         // Matches donor CommCenterService::sendMessage @ 0x10b5fc:
         // when reply != 0, requests stamp sender sessionId into reply so
@@ -588,7 +611,7 @@ int32_t DmtpCore::sendMessage(int32_t sessionId, const CoreDmtpMessage& msg, int
         } else {
             CoreDmtpFrameWrapper w;
             w.magicNumb = static_cast<int8_t>(kDmtpMagicV2);
-            w.dataSize = static_cast<int32_t>(frame.dataSize);
+            w.dataSize = static_cast<int32_t>(frame.data.size());
             w.topicId = static_cast<int8_t>(frame.topicId);
             w.businessId = static_cast<int8_t>(frame.businessId);
             w.msgType = static_cast<int8_t>(frame.msgType);
@@ -610,9 +633,9 @@ void DmtpCore::enableChannel(int32_t clientId, bool enabled) {
 
     {
         std::lock_guard<std::mutex> lock(mMutex);
-        if (mChannelClientId == clientId) {
+        if (clientId > 0 && mChannelClientId == clientId && mChannelClient != nullptr) {
             mChannelEnabled = enabled;
-            available = (mChannelClient != nullptr && mChannelEnabled);
+            available = mChannelEnabled;
             notify = true;
             targets = snapshotClientsLocked();
         }
@@ -635,9 +658,9 @@ void DmtpCore::notifyDeviceState(int32_t clientId, int32_t /*dvd*/, bool enabled
         if (version > 0) {
             mDeviceVersion = version;
         }
-        if (mChannelClientId == clientId) {
+        if (clientId > 0 && mChannelClientId == clientId && mChannelClient != nullptr) {
             mChannelEnabled = enabled;
-            available = (mChannelClient != nullptr && mChannelEnabled);
+            available = mChannelEnabled;
             notify = true;
             targets = snapshotClientsLocked();
         }
@@ -675,9 +698,8 @@ void DmtpCore::receiveFromDev(int32_t /*dvd*/, const CoreDmtpFrameWrapper& wrapp
     frame.reply = static_cast<uint16_t>(wrapper.reply & 0xFFFF);
     frame.serialNumb = static_cast<uint16_t>(wrapper.serialNumb & 0xFFFF);
     frame.msgId = static_cast<uint16_t>(wrapper.msgId & 0xFFFF);
-    const size_t payloadLen = std::min(wrapper.data.size(), kDmtpMaxPayloadSize);
-    frame.data.assign(wrapper.data.begin(), wrapper.data.begin() + payloadLen);
-    frame.dataSize = static_cast<uint16_t>(payloadLen);
+    frame.data = wrapper.data;
+    frame.dataSize = static_cast<uint16_t>(std::min(wrapper.data.size(), kDmtpMaxPayloadSize));
 
     dispatchInboundFrame(frame, /*isLocal=*/false);
 }
@@ -742,34 +764,37 @@ void DmtpCore::dispatchInboundFrame(const DmtpFrame& frame, bool isLocal) {
             }
         };
 
+        auto matchSessions = [&](int32_t requiredType) {
+            for (const auto& [sid, sess] : mSessions) {
+                if (sess.topicId == frame.topicId &&
+                    sess.businessId == frame.businessId &&
+                    (requiredType == 0 || sess.type == requiredType) &&
+                    sess.local == isLocal) {
+                    addIfClientAlive(sess);
+                }
+            }
+            if (deliveries.empty()) {
+                for (const auto& [sid, sess] : mSessions) {
+                    if (sess.topicId == frame.topicId &&
+                        sess.businessId == frame.businessId &&
+                        (requiredType == 0 || sess.type == requiredType)) {
+                        addIfClientAlive(sess);
+                    }
+                }
+            }
+        };
+
         if (frame.msgType == kMsgTypeResponse && frame.reply != 0) {
             auto sit = mSessions.find(frame.reply);
-            if (sit != mSessions.end()) {
+            if (sit != mSessions.end() && sit->second.topicId == frame.topicId) {
                 addIfClientAlive(sit->second);
             }
         } else if (frame.msgType == kMsgTypeRequest) {
-            for (const auto& [sid, sess] : mSessions) {
-                if (sess.topicId == frame.topicId &&
-                    sess.businessId == frame.businessId &&
-                    sess.type == kSessionTypeProvider) {
-                    addIfClientAlive(sess);
-                }
-            }
+            matchSessions(kSessionTypeProvider);
         } else if (frame.msgType == kMsgTypeResponse) {
-            for (const auto& [sid, sess] : mSessions) {
-                if (sess.topicId == frame.topicId &&
-                    sess.businessId == frame.businessId &&
-                    sess.type == kSessionTypeDefault) {
-                    addIfClientAlive(sess);
-                }
-            }
+            matchSessions(kSessionTypeDefault);
         } else {
-            for (const auto& [sid, sess] : mSessions) {
-                if (sess.topicId == frame.topicId &&
-                    sess.businessId == frame.businessId) {
-                    addIfClientAlive(sess);
-                }
-            }
+            matchSessions(0);
         }
     }
 

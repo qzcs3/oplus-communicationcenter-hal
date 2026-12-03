@@ -69,13 +69,15 @@ private:
     struct LinkedClient {
         ndk::SpAIBinder binder;
         DeathCookie* cookie = nullptr;
+        bool linked = false;
+        bool disconnectPending = false;
     };
 
     struct LinkTable {
         std::mutex mutex;
         std::unordered_map<int32_t, LinkedClient> active;
-        // Used only if AIBinder_DeathRecipient_setOnUnlinked is unavailable
-        std::vector<std::unique_ptr<DeathCookie>> fallbackOwned;
+        // Used only if AIBinder_DeathRecipient_setOnUnlinked is unavailable (API < 33)
+        std::unordered_map<DeathCookie*, std::unique_ptr<DeathCookie>> fallbackOwned;
     };
 
     static void onBinderDied(void* cookie);

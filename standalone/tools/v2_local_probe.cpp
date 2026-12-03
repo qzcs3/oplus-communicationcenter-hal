@@ -8,11 +8,15 @@
 #include "DmtpWire.h"
 
 #include <aidl/vendor/oplus/hardware/communicationcenter/BnDmtpClient.h>
+#include <aidl/vendor/oplus/hardware/communicationcenter/BpDmtpClient.h>
 #include <aidl/vendor/oplus/hardware/communicationcenter/BpDmtpService.h>
 #include <aidl/vendor/oplus/hardware/communicationcenter/DmtpConstants.h>
+#include <android/binder_manager.h>
 #include <android/binder_process.h>
 
+#include <atomic>
 #include <cstdio>
+#include <dlfcn.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -216,6 +220,72 @@ int main() {
     check(proxy->unRegitsterChannel(cid1, &ret).isOk() && ret == 0, "unRegitsterChannel ok");
     check(proxy->disConnect(cid1, &ret).isOk() && ret == 0, "disConnect c1 ok");
     check(proxy->disConnect(cid2, &ret).isOk() && ret == 0, "disConnect c2 ok");
+
+    // 10. Regression: -1 sentinel must not poison channel state & >65535B V2 payload preserved
+    check(proxy->enableChannel(-1, true).isOk(), "enableChannel(-1, true) does not crash");
+    check(proxy->isChannelAvailable(&avail).isOk() && !avail,
+          "channel unavailable after enableChannel(-1, true)");
+    int32_t cid3 = -1;
+    auto c3 = ndk::SharedRefBase::make<ProbeClient>();
+    check(proxy->connect("sentinel_check", c3, &cid3).isOk() && cid3 > 0, "connect c3 ok");
+    check(proxy->registerAsChannel(cid3, &ret).isOk() && ret == 0, "registerAsChannel(c3) ok");
+    check(proxy->isChannelAvailable(&avail).isOk() && !avail,
+          "channel remains disabled after registerAsChannel (no -1 poisoning)");
+    check(proxy->notifyDeviceState(cid3, 0, true, 2).isOk(), "notifyDeviceState(c3, v2, true) ok");
+    int32_t bigSid = -1;
+    check(proxy->openSession(cid3, 1, "virtualcomm", "ril0", false, 3, &bigSid).isOk() && bigSid > 0,
+          "openSession for 70KB V2 payload ok");
+    DmtpMessage bigMsg;
+    bigMsg.msgType = 2;
+    bigMsg.local = false;
+    bigMsg.msgId = 777;
+    bigMsg.reply = 1;
+    bigMsg.reserve = 2;
+    bigMsg.data.assign(70000, 0x5A);
+    int32_t bigSerial = -1;
+    check(proxy->sendMessage(bigSid, bigMsg, 3, &bigSerial).isOk() && bigSerial > 0,
+          "sendMessage 70KB V2 payload over Binder ok");
+    check(!c3->devFrames.empty() && c3->devFrames.back().second.mDataSize == 70000 &&
+              c3->devFrames.back().second.data.size() == 70000,
+          "V2 sentToDev preserved full 70KB payload over Binder");
+    check(proxy->disConnect(cid3, &ret).isOk() && ret == 0, "disConnect c3 ok");
+
+    // 11. Live Android 17 libbinder_ndk DeathRecipient setOnUnlinked + remote binder link/unlink
+    using SetOnUnlinkedFn = void (*)(AIBinder_DeathRecipient*, void (*)(void*));
+    auto setOnUnlinked = reinterpret_cast<SetOnUnlinkedFn>(
+        dlsym(RTLD_DEFAULT, "AIBinder_DeathRecipient_setOnUnlinked"));
+    check(setOnUnlinked != nullptr,
+          "dlsym(AIBinder_DeathRecipient_setOnUnlinked) resolved on target");
+    if (setOnUnlinked != nullptr) {
+        static std::atomic<int> unlinkedCalls{0};
+        unlinkedCalls.store(0);
+        auto* dr = AIBinder_DeathRecipient_new([](void*) {});
+        setOnUnlinked(dr, [](void*) { unlinkedCalls.fetch_add(1); });
+        int dummyCookie = 0;
+        // Calling linkToDeath on a local binder fails (STATUS_INVALID_OPERATION) and
+        // MUST synchronously invoke onUnlinked exactly once on Android 13+ libbinder_ndk.
+        binder_status_t failSt = AIBinder_linkToDeath(rawBinder.get(), dr, &dummyCookie);
+        check(failSt != STATUS_OK && unlinkedCalls.load() == 1,
+              "failed AIBinder_linkToDeath invokes onUnlinked exactly once (no double-free)");
+        AIBinder_DeathRecipient_delete(dr);
+    }
+
+    // Exercise DmtpService::connect + disConnect against a genuine remote binder (isRemote==true)
+    ndk::SpAIBinder remoteRef(
+        AServiceManager_checkService("vendor.oplus.hardware.stability.oplus_project.IOplusProject/default"));
+    if (remoteRef.get() != nullptr && AIBinder_isRemote(remoteRef.get())) {
+        auto remoteCli = ndk::SharedRefBase::make<BpDmtpClient>(remoteRef);
+        int32_t remoteCid = -1;
+        check(impl->connect("remote_link_test", remoteCli, &remoteCid).isOk() &&
+                  remoteCid > 0 && core->clientCount() == 1,
+              "DmtpService::connect with real remote binder (AIBinder_linkToDeath STATUS_OK)");
+        int32_t remoteDup = 0;
+        check(impl->connect("remote_link_dup", remoteCli, &remoteDup).isOk() &&
+                  remoteDup == -4 && core->clientCount() == 1,
+              "DmtpService::connect rejects duplicate real remote binder (-4)");
+        check(impl->disConnect(remoteCid, &ret).isOk() && ret == 0 && core->clientCount() == 0,
+              "DmtpService::disConnect unlinks real remote binder & cleans up cleanly");
+    }
 
     std::printf("\nv2_local_probe: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;

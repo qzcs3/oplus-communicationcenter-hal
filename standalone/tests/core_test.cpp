@@ -541,7 +541,149 @@ void testConcurrencyStress() {
     }
     CHECK(okCount.load() == 6, "6 concurrent worker threads completed cleanly");
     CHECK(core.clientCount() == 0, "all concurrent clients cleaned up");
+    // Concurrency & stress
     CHECK(core.sessionCount() == 1, "only internal commcenter session remains after stress");
+}
+
+void testRegressionEdgeCases() {
+    // 1. Sentinel clientId == -1 must NOT match uninitialized mChannelClientId == -1
+    //    or poison mChannelEnabled / emit spurious broadcasts.
+    {
+        DmtpCore core;
+        auto ep1 = std::make_shared<MockEndpoint>();
+        auto ep2 = std::make_shared<MockEndpoint>();
+        int32_t cid1 = core.connect("c1", ep1);
+        int32_t cid2 = core.connect("c2", ep2);
+
+        core.enableChannel(-1, true);
+        core.notifyDeviceState(-1, 0, true, 2);
+        CHECK(core.disConnect(-1) == kErrNoErr, "disConnect(-1) safe no-op");
+        CHECK(core.unRegitsterChannel(-1) == kErrNoErr, "unRegitsterChannel(-1) safe no-op");
+        CHECK(ep1->channelEvents.empty() && ep2->channelEvents.empty(),
+              "invalid clientId=-1 emits zero spurious channel callbacks");
+        CHECK(!core.isChannelAvailable(), "channel remains unavailable after -1 calls");
+
+        // Subsequent legitimate registerAsChannel must start disabled (not poisoned!)
+        CHECK(core.registerAsChannel(cid1) == kErrNoErr, "registerAsChannel(cid1) ok");
+        CHECK(!core.isChannelAvailable(),
+              "channel still unavailable after registerAsChannel (mChannelEnabled not poisoned)");
+        core.enableChannel(cid1, true);
+        CHECK(core.isChannelAvailable(), "channel enabled by real owner");
+
+        // Switching channel owner resets enabled state and broadcasts false
+        CHECK(core.registerAsChannel(cid2) == kErrNoErr, "channel takeover by cid2 ok");
+        CHECK(!core.isChannelAvailable(), "channel disabled on owner switch");
+        CHECK(!ep1->channelEvents.empty() && ep1->channelEvents.back() == false,
+              "clients notified false on channel owner switch");
+    }
+
+    // 2. Large payloads (> 65535 bytes) preserved intact on local and V2 DmtpFrameWrapper paths
+    {
+        DmtpCore core;
+        auto chanEp = std::make_shared<MockEndpoint>();
+        auto provEp = std::make_shared<MockEndpoint>();
+        auto callEp = std::make_shared<MockEndpoint>();
+        int32_t chanCid = core.connect("chan", chanEp);
+        int32_t provCid = core.connect("prov", provEp);
+        int32_t callCid = core.connect("call", callEp);
+
+        int32_t localProvSid = core.openSession(provCid, kSessionTypeProvider, "virtualcomm", "ril0", true, 3);
+        int32_t callSid = core.openSession(callCid, kSessionTypeDefault, "virtualcomm", "ril0", true, 3);
+        CHECK(localProvSid > 0 && callSid > 0, "large payload sessions opened");
+
+        std::vector<uint8_t> bigPayload(70000);
+        for (size_t i = 0; i < bigPayload.size(); ++i) {
+            bigPayload[i] = static_cast<uint8_t>((i * 37) & 0xFF);
+        }
+
+        CoreDmtpMessage localBig;
+        localBig.msgType = kMsgTypeRequest;
+        localBig.local = true;
+        localBig.msgId = 500;
+        localBig.reply = 1;
+        localBig.reserve = kBusinessRil0;
+        localBig.data = bigPayload;
+        CHECK(core.sendMessage(callSid, localBig, 3) > 0, "local 70KB sendMessage ok");
+        CHECK(provEp->receivedMessages.size() == 1 &&
+                  provEp->receivedMessages[0].second.data.size() == 70000 &&
+                  provEp->receivedMessages[0].second.data == bigPayload,
+              "local 70KB payload delivered without 65535B truncation");
+
+        // V2 remote sentToDev & receiveFromDev preserve 70KB payload
+        core.registerAsChannel(chanCid);
+        core.notifyDeviceState(chanCid, 0, true, 2);
+        CoreDmtpMessage remBig = localBig;
+        remBig.local = false;
+        CHECK(core.sendMessage(callSid, remBig, 3) > 0, "V2 remote 70KB sendMessage ok");
+        CHECK(chanEp->devFrames.size() == 1 &&
+                  chanEp->devFrames[0].second.dataSize == 70000 &&
+                  chanEp->devFrames[0].second.data == bigPayload,
+              "V2 sentToDev preserves full 70KB payload and int32 dataSize");
+
+        CoreDmtpFrameWrapper inBig = chanEp->devFrames[0].second;
+        core.receiveFromDev(0, inBig);
+        CHECK(provEp->receivedMessages.size() == 2 &&
+                  provEp->receivedMessages[1].second.data.size() == 70000 &&
+                  provEp->receivedMessages[1].second.data == bigPayload,
+              "V2 receiveFromDev preserves full 70KB payload");
+    }
+
+    // 3. Coexisting local & remote providers are strictly isolated by isLocal,
+    //    and cross-topic RESPONSE reply spoofing is rejected.
+    {
+        DmtpCore core;
+        auto localProvEp = std::make_shared<MockEndpoint>();
+        auto remoteProvEp = std::make_shared<MockEndpoint>();
+        auto callerEp = std::make_shared<MockEndpoint>();
+
+        int32_t lpCid = core.connect("local_prov", localProvEp);
+        int32_t rpCid = core.connect("remote_prov", remoteProvEp);
+        int32_t cCid = core.connect("caller", callerEp);
+
+        int32_t lpSid = core.openSession(lpCid, kSessionTypeProvider, "virtualcomm", "ril1", true, 3);
+        int32_t rpSid = core.openSession(rpCid, kSessionTypeProvider, "virtualcomm", "ril1", false, 3);
+        int32_t cSid = core.openSession(cCid, kSessionTypeDefault, "virtualcomm", "ril1", true, 3);
+        CHECK(lpSid > 0 && rpSid > 0 && cSid > 0, "coexisting local & remote providers opened");
+
+        // Local request -> ONLY local provider receives it
+        CoreDmtpMessage lreq;
+        lreq.msgType = kMsgTypeRequest;
+        lreq.local = true;
+        lreq.msgId = 11;
+        lreq.reply = 1;
+        lreq.reserve = kBusinessRil1;
+        lreq.data = {0x11};
+        CHECK(core.sendMessage(cSid, lreq, 3) > 0, "local request sent");
+        CHECK(localProvEp->receivedMessages.size() == 1 && remoteProvEp->receivedMessages.empty(),
+              "local request isolated to local provider only");
+
+        // Remote inbound frame -> ONLY remote provider receives it
+        CoreDmtpFrameWrapper rframe;
+        rframe.magicNumb = static_cast<int8_t>(kDmtpMagicV2);
+        rframe.topicId = kTopicVirtualComm;
+        rframe.businessId = kBusinessRil1;
+        rframe.msgType = kMsgTypeRequest;
+        rframe.msgId = 22;
+        rframe.data = {0x22};
+        rframe.dataSize = 1;
+        core.receiveFromDev(0, rframe);
+        CHECK(remoteProvEp->receivedMessages.size() == 1 && localProvEp->receivedMessages.size() == 1,
+              "remote frame isolated to remote provider only");
+
+        // Cross-topic RESPONSE spoof (topic=test, reply=cSid which belongs to virtualcomm) rejected
+        CHECK(core.createTopic("test", false, "123", "321") == kErrNoErr, "create test topic");
+        CoreDmtpFrameWrapper spoofResp;
+        spoofResp.magicNumb = static_cast<int8_t>(kDmtpMagicV2);
+        spoofResp.topicId = kTopicTest;
+        spoofResp.businessId = kBusinessTest;
+        spoofResp.msgType = kMsgTypeResponse;
+        spoofResp.reply = cSid;
+        spoofResp.msgId = 99;
+        spoofResp.data = {0xFF};
+        spoofResp.dataSize = 1;
+        core.receiveFromDev(0, spoofResp);
+        CHECK(callerEp->receivedMessages.empty(), "cross-topic RESPONSE reply rejected");
+    }
 }
 
 }  // namespace
@@ -555,6 +697,7 @@ int main() {
     testRemoteV1V2ChannelAndSystemMsgs();
     testStateNotificationsAndReentrancy();
     testConcurrencyStress();
+    testRegressionEdgeCases();
 
     std::printf("core_test: %d passed, %d failed\n", gPassed, gFailed);
     return gFailed == 0 ? 0 : 1;

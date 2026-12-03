@@ -172,7 +172,7 @@ DmtpService::~DmtpService() {
     }
     if (mDeathRecipient != nullptr) {
         for (auto& [id, lc] : leftover) {
-            if (lc.binder.get() != nullptr && lc.cookie != nullptr) {
+            if (lc.linked && lc.binder.get() != nullptr && lc.cookie != nullptr) {
                 AIBinder_unlinkToDeath(lc.binder.get(), mDeathRecipient, lc.cookie);
             }
         }
@@ -186,9 +186,10 @@ void DmtpService::onBinderDied(void* rawCookie) {
     if (cookie == nullptr) {
         return;
     }
+    const int32_t clientId = cookie->clientId;
     if (auto links = cookie->links.lock()) {
         std::lock_guard<std::mutex> lock(links->mutex);
-        auto it = links->active.find(cookie->clientId);
+        auto it = links->active.find(clientId);
         if (it != links->active.end() && it->second.cookie == cookie) {
             links->active.erase(it);
         }
@@ -196,8 +197,8 @@ void DmtpService::onBinderDied(void* rawCookie) {
     if (auto core = cookie->core.lock()) {
         __android_log_print(ANDROID_LOG_INFO, kLogTag,
                             "Client binder died (clientId=%d); cleaning up sessions",
-                            cookie->clientId);
-        core->disConnect(cookie->clientId);
+                            clientId);
+        core->disConnect(clientId);
     }
 }
 
@@ -224,16 +225,52 @@ ndk::ScopedAStatus DmtpService::connect(const std::string& in_name,
         ndk::SpAIBinder clientBinder = in_client->asBinder();
         if (clientBinder.get() != nullptr && AIBinder_isRemote(clientBinder.get())) {
             auto* cookie = new DeathCookie{mCore, mLinks, clientId};
+            // Pre-register BEFORE AIBinder_linkToDeath so an immediate onBinderDied
+            // on another Binder thread finds and erases the entry instead of racing
+            // with a post-link insert (which would leave a dangling cookie & leaked binder).
+            {
+                std::lock_guard<std::mutex> lock(mLinks->mutex);
+                mLinks->active[clientId] = LinkedClient{clientBinder, cookie, false, false};
+                if (!mHasOnUnlinked) {
+                    mLinks->fallbackOwned.emplace(cookie, std::unique_ptr<DeathCookie>(cookie));
+                }
+            }
+
             const binder_status_t st =
                 AIBinder_linkToDeath(clientBinder.get(), mDeathRecipient, cookie);
+
             if (st == STATUS_OK) {
-                std::lock_guard<std::mutex> lock(mLinks->mutex);
-                mLinks->active[clientId] = LinkedClient{std::move(clientBinder), cookie};
-                if (!mHasOnUnlinked) {
-                    mLinks->fallbackOwned.emplace_back(cookie);
+                bool needUnlink = false;
+                {
+                    std::lock_guard<std::mutex> lock(mLinks->mutex);
+                    auto it = mLinks->active.find(clientId);
+                    if (it != mLinks->active.end() && it->second.cookie == cookie) {
+                        if (it->second.disconnectPending) {
+                            needUnlink = true;
+                            mLinks->active.erase(it);
+                        } else {
+                            it->second.linked = true;
+                        }
+                    }
+                }
+                if (needUnlink) {
+                    AIBinder_unlinkToDeath(clientBinder.get(), mDeathRecipient, cookie);
                 }
             } else {
-                delete cookie;
+                // On Android 13+ with AIBinder_DeathRecipient_setOnUnlinked,
+                // libbinder_ndk's ~TransferDeathRecipient() already invokes
+                // onBinderUnlinked(cookie) before returning non-STATUS_OK.
+                // Only free cookie explicitly when !mHasOnUnlinked (API < 33).
+                {
+                    std::lock_guard<std::mutex> lock(mLinks->mutex);
+                    auto it = mLinks->active.find(clientId);
+                    if (it != mLinks->active.end() && it->second.cookie == cookie) {
+                        mLinks->active.erase(it);
+                    }
+                    if (!mHasOnUnlinked) {
+                        mLinks->fallbackOwned.erase(cookie);
+                    }
+                }
                 mCore->disConnect(clientId);
                 *_aidl_return = oplus_commcenter::kErrServiceUnavailable;
                 return ndk::ScopedAStatus::fromStatus(st);
@@ -254,11 +291,15 @@ ndk::ScopedAStatus DmtpService::disConnect(int32_t in_clientId, int32_t* _aidl_r
         std::lock_guard<std::mutex> lock(mLinks->mutex);
         auto it = mLinks->active.find(in_clientId);
         if (it != mLinks->active.end()) {
-            toUnlink = std::move(it->second);
-            mLinks->active.erase(it);
+            if (it->second.linked) {
+                toUnlink = std::move(it->second);
+                mLinks->active.erase(it);
+            } else {
+                it->second.disconnectPending = true;
+            }
         }
     }
-    if (mDeathRecipient != nullptr && toUnlink.binder.get() != nullptr &&
+    if (mDeathRecipient != nullptr && toUnlink.linked && toUnlink.binder.get() != nullptr &&
         toUnlink.cookie != nullptr) {
         AIBinder_unlinkToDeath(toUnlink.binder.get(), mDeathRecipient, toUnlink.cookie);
     }
