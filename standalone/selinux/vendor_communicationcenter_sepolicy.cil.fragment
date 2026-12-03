@@ -1,0 +1,56 @@
+; Reference SELinux CIL fragment for Samsung Galaxy A52s 5G (plat_sepolicy_vers=30.0)
+; Stage into target/vendor/etc/selinux/{vendor_sepolicy.cil,vendor_service_contexts,vendor_file_contexts}
+; ONLY when explicitly approved for vendor.img integration.
+;
+; --- vendor_service_contexts ---
+; vendor.oplus.hardware.communicationcenter.IDmtpService/default u:object_r:hal_commcenter_service:s0
+;
+; --- vendor_file_contexts ---
+; /(vendor|system/vendor|odm)/bin/hw/vendor\.oplus\.hardware\.communicationcenter-V2-service u:object_r:hal_commcenter_oplus_exec:s0
+;
+; --- vendor_sepolicy.cil ---
+; === HAL-M5: OPlus CommunicationCenter / IDmtpService AIDL HAL (V2) ===
+(type hal_commcenter_oplus)
+(roletype object_r hal_commcenter_oplus)
+(type hal_commcenter_oplus_exec)
+(roletype object_r hal_commcenter_oplus_exec)
+(type hal_commcenter_service)
+(roletype object_r hal_commcenter_service)
+
+(typeattribute hal_commcenter)
+(typeattribute hal_commcenter_client)
+(typeattribute hal_commcenter_server)
+
+(typeattributeset domain (hal_commcenter_oplus))
+(typeattributeset halserverdomain (hal_commcenter_oplus))
+(typeattributeset mlstrustedsubject (hal_commcenter_oplus))
+(typeattributeset hal_commcenter (hal_commcenter_oplus))
+(typeattributeset hal_commcenter_server (hal_commcenter_oplus))
+(typeattributeset hal_commcenter_client (system_server_30_0 system_app_30_0 platform_app_30_0 priv_app_30_0 radio_30_0 shell_30_0 dumpstate_30_0 rild))
+(typeattributeset file_type (hal_commcenter_oplus_exec))
+(typeattributeset exec_type (hal_commcenter_oplus_exec))
+(typeattributeset vendor_file_type (hal_commcenter_oplus_exec))
+(typeattributeset hal_service_type (hal_commcenter_service))
+(typeattributeset vendor_service (hal_commcenter_service))
+(typeattributeset service_manager_type (hal_commcenter_service))
+
+; Init domain transition
+(allow init_30_0 hal_commcenter_oplus_exec (file (read getattr map execute open)))
+(allow init_30_0 hal_commcenter_oplus (process (transition siginh rlimitinh)))
+(dontaudit init_30_0 hal_commcenter_oplus (process (noatsecure)))
+(allow hal_commcenter_oplus hal_commcenter_oplus_exec (file (read getattr map execute open entrypoint)))
+(typetransition init_30_0 hal_commcenter_oplus_exec process hal_commcenter_oplus)
+
+; ServiceManager & bidirectional Binder IPC (IDmtpService <-> IDmtpClient)
+(allow hal_commcenter_server hal_commcenter_service (service_manager (add find)))
+(allow hal_commcenter_client hal_commcenter_service (service_manager (find)))
+(dontaudit untrusted_app_30_0 hal_commcenter_service (service_manager (find)))
+(allow hal_commcenter_client hal_commcenter_server (binder (call transfer)))
+(allow hal_commcenter_server hal_commcenter_client (binder (call transfer)))
+(allow hal_commcenter_client hal_commcenter_server (fd (use)))
+(allow hal_commcenter_server hal_commcenter_client (fd (use)))
+(allow hal_commcenter_server servicemanager_30_0 (binder (call transfer)))
+(allow servicemanager_30_0 hal_commcenter_server (binder (call transfer)))
+(allow servicemanager_30_0 hal_commcenter_server (dir (search)))
+(allow servicemanager_30_0 hal_commcenter_server (file (read open)))
+(allow servicemanager_30_0 hal_commcenter_server (process (getattr)))

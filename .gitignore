@@ -1,0 +1,6 @@
+standalone/build/
+standalone/dist/
+*.o
+*.d
+*.a
+*.so

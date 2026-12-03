@@ -1,0 +1,22 @@
+#pragma once
+
+#include <android/binder_ibinder.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Platform LL-NDK binder stability entry points (exported by libbinder_ndk.so
+// since API 30: AIBinder_markVintfStability@@LIBBINDER_NDK30).
+void AIBinder_markVintfStability(AIBinder* binder);
+void AIBinder_markSystemStability(AIBinder* binder);
+void AIBinder_markVendorStability(AIBinder* binder);
+
+// Platform binder transaction flag (AOSP binder_ibinder_platform.h).
+#ifndef FLAG_PRIVATE_LOCAL
+#define FLAG_PRIVATE_LOCAL ((binder_flags_t)0x10000000u)
+#endif
+
+#ifdef __cplusplus
+}
+#endif
